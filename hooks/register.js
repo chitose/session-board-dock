@@ -188,9 +188,9 @@ const notSpare = (...dirs) => dirs.find((dir) => dir && !isSpare(dir)) ?? ''
 // The folder the mod and the window share, per OS (the window's shared_dir in app/src-tauri)
 async function dataDir($) {
   const os = await osOf($)
-  if (os === 'windows') return ((await $.env.get('APPDATA')) || (await homeOf($)) + '/AppData/Roaming') + '/session-board'
-  if (os === 'linux') return ((await $.env.get('XDG_DATA_HOME')) || (await homeOf($)) + '/.local/share') + '/session-board'
-  return (await homeOf($)) + '/Library/Application Support/session-board'
+  if (os === 'windows') return ((await $.env.get('APPDATA')) || (await homeOf($)) + '/AppData/Roaming') + '/session-board-dock'
+  if (os === 'linux') return ((await $.env.get('XDG_DATA_HOME')) || (await homeOf($)) + '/.local/share') + '/session-board-dock'
+  return (await homeOf($)) + '/Library/Application Support/session-board-dock'
 }
 
 // PowerShell on Windows, which has no sh: a script run with its arguments as literals
@@ -1497,204 +1497,29 @@ function reportFailure($, err) {
 }
 
 
-// ---- Dock: the board as a pane beside the chat instead of a separate window ----
-const PANE = 'session-board'
-const PANE_TITLE = 'Session Board'
-const POLL_MS = 3000
-const ORDER = { 'needs-you': 0, working: 1, idle: 2 }
-const rowsAtom = atom({ plugin: 'session-board-dock', key: 'rows' }, [], { shape: 'rows-2' })
-const strs = (x) => (Array.isArray(x) ? x.filter((s) => typeof s === 'string') : [])
-const dirName = (p) => String(p ?? '').split(/[\/]/).filter(Boolean).pop() ?? '?'
+// ---- The window: the original Session Board window, built from app/ with session navigation
+// (`app/install-window.ps1`)
+const windowAtom = atom({ plugin: 'session-board-dock', key: 'windowOpened' }, false)
 
-async function refreshRows($) {
-  // The live-session registry: names, where each runs (Desktop, Remote Control, terminal)
-  const home = await homeOf($)
-  const regs = new Map()
-  for (const f of await $.fs.list(home + '/.claude/sessions').catch(() => [])) {
-    if (!f.name.endsWith('.json')) continue
-    try {
-      const r = JSON.parse(await $.fs.read(home + '/.claude/sessions/' + f.name))
-      if (r?.sessionId) regs.set(r.sessionId, r)
-    } catch {
-      // A registry file being written: skip it
-    }
-  }
-  const now = await $.clock.now()
-  const list = []
-  for (const key of await $.store.keys()) {
-    if (!key.startsWith(PREFIX)) continue
-    const rec = await $.store.get(key)
-    if (!rec?.id) continue
-    const reg = regs.get(rec.id) ?? {}
-    const status = rec.status in ORDER ? rec.status : 'idle'
-    let changed = rec.statusSince ?? rec.updatedAt ?? 0
-    if (status === 'idle' && rec.lastMessageAt > 0) changed = changed ? Math.min(changed, rec.lastMessageAt) : rec.lastMessageAt
-    const since = changed ? Math.max(0, (now - changed) / 1000) : 0
-    // Quiet for 12 hours: off the board, as in the window
-    if (status === 'idle' && since > 12 * 3600) continue
-    const tasks = (Array.isArray(rec.tasks) ? rec.tasks : []).filter((t) => t?.status === 'pending' || t?.status === 'in_progress')
-    const active = strs(rec.summary?.active)
-    const pending = strs(rec.summary?.pending)
-    const endsWaiting = (x) => / · waits on you$/.test(x)
-    const summaryItems = [
-      ...active.filter((x) => !endsWaiting(x)).map((text) => ({ text, active: true, waitsOnYou: false })),
-      ...[...active.filter(endsWaiting), ...pending].map((x) => ({
-        text: x.replace(WAITS, ' ').trim(),
-        active: false,
-        waitsOnYou: /waits on you/i.test(x) && status === 'idle',
-      })),
-    ]
-    const fromTaskList = tasks.length > 0
-    const items = fromTaskList
-      ? [...summaryItems.filter((i) => i.waitsOnYou), ...tasks.map((t) => ({ text: String(t.subject ?? ''), active: t.status === 'in_progress', waitsOnYou: false }))]
-      : summaryItems
-    const cwd = rec.cwd ?? reg.cwd ?? ''
-    list.push({
-      id: rec.id,
-      status,
-      since,
-      name: (reg.nameSource === 'derived' && rec.title) || reg.name || rec.title || dirName(cwd),
-      chip: reg.entrypoint === 'claude-desktop' ? 'DESKTOP' : reg.bridgeSessionId ? 'RC' : 'CLI',
-      task: rec.summary?.task ?? '',
-      ask: status === 'needs-you' ? (rec.ask ?? '') : '',
-      side: rec.summary?.side ?? '',
-      paused: rec.summary?.paused ?? '',
-      done: rec.summary?.done ?? '',
-      request: rec.request ?? '',
-      step: rec.step ?? '',
-      items,
-      fromTaskList,
-    })
-  }
-  // The same order in every session's pane: needs you, working, idle; newest in each first
-  list.sort((a, b) => ORDER[a.status] - ORDER[b.status] || a.since - b.since || (a.id < b.id ? -1 : 1))
-  await update($, rowsAtom, () => list)
-}
-
-// Take the person to a session: a Remote Control one by its claude.ai page, a Desktop one by its
-// Desktop id, otherwise the terminal window it runs in.
-async function openSession($, id) {
-  const home = await homeOf($)
-  const dir = home + '/.claude/sessions'
-  let reg = null
-  for (const f of await $.fs.list(dir).catch(() => [])) {
-    if (!f.name.endsWith('.json')) continue
-    try {
-      const r = JSON.parse(await $.fs.read(dir + '/' + f.name))
-      if (r?.sessionId === id) { reg = r; break }
-    } catch {
-      // A registry file being written: skip it
-    }
-  }
-  if (!reg) return $.ui.toast('Session Board: that session is no longer running')
+async function windowExe($) {
   const os = await osOf($)
-  const openUrl = (url) =>
-    os === 'windows'
-      ? powershell($, `Start-Process ${psQuote(url)}`, 15000)
-      : $.process.run([os === 'macos' ? 'open' : 'xdg-open', url], { timeoutMs: 15000 })
-  if (reg.bridgeSessionId) return openUrl('claude://claude.ai/code/' + reg.bridgeSessionId)
-  if (reg.entrypoint === 'claude-desktop' && reg.hostSessionId) {
-    return openUrl('claude://code/continue?session=' + encodeURIComponent(reg.hostSessionId) + '&source=session_board')
-  }
-  if (!reg.pid) return
-  if (os === 'windows') {
-    // Walk up from the claude process to the first ancestor with a window, and bring it forward
-    const script = `$p = ${Number(reg.pid)}; $sh = New-Object -ComObject WScript.Shell
-for ($i = 0; $i -lt 8 -and $p; $i++) {
-  $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
-  if ($proc -and $proc.MainWindowHandle -ne 0) { [void]$sh.AppActivate($p); break }
-  $p = (Get-CimInstance Win32_Process -Filter "ProcessId=$p" -ErrorAction SilentlyContinue).ParentProcessId
-}`
-    return powershell($, script, 15000)
-  }
-  if (os === 'macos') return $.process.run(['osascript', '-e', `tell application "System Events" to set frontmost of (first process whose unix id is ${Number(reg.pid)}) to true`], { timeoutMs: 15000 })
+  if (os !== 'windows') return { os, exe: '' }
+  const local = (await $.env.get('LOCALAPPDATA')) || (await homeOf($)) + '/AppData/Local'
+  return { os, exe: local + '/Programs/Session Board Dock/session-board-dock.exe' }
 }
 
-// The window's dark palette (style.css)
-const PAL = {
-  text: '#F2F2F3', muted: '#9A9AA0', soft: '#B4B5B9', doing: '#DADADF', chip: '#45464B', track: '#26272B',
-  amber: '#E8A93A', amberInk: '#1A1203', amberText: '#F0BE62', green: '#4CC38A', greenInk: '#04140B', idle: '#8D8E91', idleInk: '#131416',
-  violet: '#C4B5FD',
-}
-// Card borders by status, in named colours every surface draws
-const BORDER = { 'needs-you': 'yellow', working: 'green', idle: 'gray' }
-const TILE = { 'needs-you': [PAL.amber, PAL.amberInk], working: [PAL.green, PAL.greenInk], idle: [PAL.idle, PAL.idleInk] }
-const STATUS_TEXT = { 'needs-you': PAL.amberText, working: PAL.green, idle: PAL.muted }
-const STATUS_LABEL = { 'needs-you': 'NEEDS YOU', working: 'WORKING', idle: 'IDLE' }
-const sinceText = (s) => (s < 60 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`)
-const tileText = (i) => ' ' + String(i + 1).padStart(2, '0') + ' '
-
-// The card's lines, as the window's cardLines makes them
-function linesOf(r) {
-  const working = r.status === 'working'
-  const out = []
-  if (r.task) out.push({ g: '◎', t: r.task, gc: PAL.soft, tc: PAL.soft })
-  if (r.ask) out.push({ g: '?', t: r.ask, gc: PAL.amber, tc: PAL.amberText })
-  if (r.side) out.push({ g: '↪', t: r.side, gc: PAL.violet, tc: PAL.violet })
-  if (r.side && r.paused) out.push({ g: '⏸', t: 'Paused: ' + r.paused, gc: PAL.muted, tc: PAL.muted })
-  const doing = working ? r.items.filter((i) => i.active) : []
-  for (const i of doing) out.push({ g: '▶', t: i.text, gc: PAL.green, tc: PAL.doing, bold: true })
-  if (working && !doing.length && r.step) out.push({ g: '▶', t: r.step, gc: PAL.green, tc: PAL.doing })
-  if (r.done) out.push({ g: '✓', t: r.done, gc: PAL.green, tc: PAL.soft })
-  const rest = working ? r.items.filter((i) => !i.active) : [...r.items.filter((i) => i.active), ...r.items.filter((i) => !i.active)]
-  for (const i of rest) {
-    out.push(i.waitsOnYou ? { g: '!', t: i.text + ' · waits on you', gc: PAL.amber, tc: PAL.amberText } : { g: '·', t: i.text, gc: PAL.muted, tc: PAL.soft })
+async function openWindow($) {
+  const { os, exe } = await windowExe($)
+  if (os !== 'windows') return 'The Session Board window is built for Windows here; it is not available on this computer yet.'
+  if (!(await $.fs.exists(exe))) {
+    return 'The Session Board window is not installed yet. Build it once with app/install-window.ps1 from the mod\'s repository (needs Rust and Node), then run /session-board-dock again.'
   }
-  if (!r.items.length && !r.done && !r.ask && r.request) out.push({ g: '', t: `You asked: “${r.request}”`, tc: PAL.muted, italic: true })
-  if (r.fromTaskList) out.push({ g: '', t: "From the session's own task list", tc: PAL.muted, italic: true })
-  return out
+  // The window shows itself on a new show-request, even if you had hidden it
+  await $.fs.write((await dataDir($)) + '/show-request', String((await $.clock.now()) / 1000)).catch(() => {})
+  await $.process.run(['cmd', '/c', 'start', '', exe], { timeoutMs: 10000 })
+  return ''
 }
 
-async function renderPane($, e) {
-  const { Box, Text, Button } = $.ui.resolve(e)
-  const list = await read($, rowsAtom)
-  const n = { 'needs-you': 0, working: 0, idle: 0 }
-  for (const r of list) n[r.status]++
-  const width = Math.max(20, (e.viewport?.columns ?? 60) - 4)
-  const total = list.length
-  // The state bar: one segment per status, its length its share
-  const seg = (count, color) => (count ? h(Text, { key: color, color }, '━'.repeat(Math.max(1, Math.round((count / total) * width)))) : null)
-  const legend = (count, color, label) =>
-    count ? h(Box, { key: label, columnGap: 1 }, h(Text, { color }, '●'), h(Text, { color: PAL.muted }, label), h(Text, { bold: true, color: PAL.text }, String(count))) : null
-  const header = h(Box, { flexDirection: 'column', marginBottom: 1 },
-    h(Box, { columnGap: 1 }, h(Text, { bold: true, color: PAL.text }, 'Sessions'), h(Text, { color: PAL.muted }, total ? `${total} open` : 'none open')),
-    total ? h(Box, {}, seg(n['needs-you'], PAL.amber), seg(n.working, PAL.green), seg(n.idle, PAL.idle)) : h(Text, { color: PAL.track }, '━'.repeat(width)),
-    h(Box, { columnGap: 2 }, legend(n['needs-you'], PAL.amber, 'Needs you'), legend(n.working, PAL.green, 'Working'), legend(n.idle, PAL.idle, 'Idle')),
-  )
-  if (!total) {
-    return h(Box, { flexDirection: 'column' }, header,
-      h(Text, { bold: true, color: PAL.text }, 'No sessions in the last 12 hours'),
-      h(Text, { color: PAL.muted }, 'Start Claude Code in a terminal, or open a session in Claude Desktop. It shows up here within a few seconds.'))
-  }
-  const cards = list.map((r, idx) => {
-    const [tileBg, tileInk] = TILE[r.status]
-    const top = h(Box, { columnGap: 1 },
-      h(Text, { backgroundColor: tileBg, color: tileInk, bold: true }, tileText(idx)),
-      h(Text, { color: PAL.muted }, r.chip),
-      r.side ? h(Text, { color: PAL.violet }, 'SIDE TASK') : null,
-      h(Box, { flexGrow: 1 }),
-      h(Text, { color: STATUS_TEXT[r.status], bold: true }, `${STATUS_LABEL[r.status]} · ${sinceText(r.since)}`),
-    )
-    const name = h(Button, { key: 'open-' + r.id, plain: true, label: r.name, onPress: () => openSession($, r.id).catch(() => {}) })
-    const lines = linesOf(r).map((l, i) =>
-      h(Box, { key: String(i), columnGap: 1 },
-        l.g ? h(Box, { width: 2, flexShrink: 0 }, h(Text, { color: l.gc }, l.g)) : null,
-        h(Text, { color: l.tc, bold: l.bold, italic: l.italic, wrap: 'wrap' }, l.t)))
-    return h(Box, { key: r.id, flexDirection: 'column', borderStyle: 'round', borderColor: BORDER[r.status], paddingX: 1 },
-      top, name, ...lines)
-  })
-  // The strip: the first session that needs you, pinned above the list
-  const first = list.find((r) => r.status === 'needs-you')
-  const strip = first
-    ? h(Box, { borderStyle: 'round', borderColor: 'yellow', paddingX: 1, columnGap: 1, marginBottom: 1 },
-        h(Text, { backgroundColor: PAL.amber, color: PAL.amberInk, bold: true }, tileText(list.indexOf(first))),
-        h(Button, { key: 'strip-' + first.id, plain: true, label: first.name, onPress: () => openSession($, first.id).catch(() => {}) }),
-        n['needs-you'] > 1 ? h(Text, { color: PAL.amberText }, `+${n['needs-you'] - 1}`) : null,
-        h(Box, { flexGrow: 1 }),
-        h(Text, { color: PAL.amberText, bold: true }, `NEEDS YOU · ${sinceText(first.since)}`))
-    : null
-  return h(Box, { flexDirection: 'column' }, header, strip, h(Box, { flexDirection: 'column', rowGap: 1 }, ...cards))
-}
 
 async function collectorStart($, e, next) {
     // A `claude -p` run or an SDK job has no one watching: keep no record for it and make no
@@ -1719,19 +1544,19 @@ async function collectorStart($, e, next) {
 
 export function register(on) {
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'session-board-dock', description: 'Open the Session Board pane' })
-    void $.ui.open({ id: PANE, title: PANE_TITLE })
-    void refreshRows($).catch(() => {})
-    $.clock.every(POLL_MS, () => void refreshRows($).catch(() => {}))
+    await $.command.register({ name: 'session-board-dock', description: 'Show the Session Board window' })
+    // The window comes up once per session, not on every reload
+    if (!(await read($, windowAtom))) {
+      await update($, windowAtom, () => true)
+      void openWindow($).then((msg) => msg && $.ui.toast(msg)).catch(() => {})
+    }
     return collectorStart($, e, next)
   })
 
   on('command.run', { command: 'session-board-dock' }, async ($) => {
-    await $.ui.open({ id: PANE, title: PANE_TITLE })
-    return { text: 'Session Board pane opened.' }
+    const msg = await openWindow($).catch((err) => 'Session Board window: ' + oneLine(err?.message ?? String(err), 200))
+    return msg ? { text: msg } : {}
   })
-
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => renderPane($, e))
 
   // /clear, /resume and /branch start a new conversation without a new session.start
   on('classic.SessionStart', { source: ['clear', 'resume', 'fork'] }, async ($, e, next) => {

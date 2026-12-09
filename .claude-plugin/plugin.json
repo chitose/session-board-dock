@@ -1,1 +1,6 @@
-{ "name": "session-board-dock", "version": "0.3.1", "description": "Session Board as a docked pane: every Claude Code session with a live summary, beside the chat instead of a separate window. Based on KiranPothana/session-board (MIT).", "types": "./types/index.d.ts" }
+{
+  "name": "session-board-dock",
+  "version": "0.4.0",
+  "description": "Session Board window with session navigation: every Claude Code session in one window, a click opens it (Claude Desktop sessions too). Based on KiranPothana/session-board (MIT).",
+  "types": "./types/index.d.ts"
+}
