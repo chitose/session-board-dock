@@ -1502,39 +1502,74 @@ const PANE = 'session-board'
 const PANE_TITLE = 'Session Board'
 const POLL_MS = 3000
 const ORDER = { 'needs-you': 0, working: 1, idle: 2 }
-const MARK = { 'needs-you': '!', working: '▶', idle: '✓' }
-const rowsAtom = atom({ plugin: 'session-board-dock', key: 'rows' }, [], { shape: 'rows-1' })
+const rowsAtom = atom({ plugin: 'session-board-dock', key: 'rows' }, [], { shape: 'rows-2' })
 const strs = (x) => (Array.isArray(x) ? x.filter((s) => typeof s === 'string') : [])
-const ago = (ms) => {
-  const s = Math.max(0, Math.round(ms / 1000))
-  return s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : `${Math.round(s / 3600)}h`
-}
 const dirName = (p) => String(p ?? '').split(/[\/]/).filter(Boolean).pop() ?? '?'
 
 async function refreshRows($) {
+  // The live-session registry: names, where each runs (Desktop, Remote Control, terminal)
+  const home = await homeOf($)
+  const regs = new Map()
+  for (const f of await $.fs.list(home + '/.claude/sessions').catch(() => [])) {
+    if (!f.name.endsWith('.json')) continue
+    try {
+      const r = JSON.parse(await $.fs.read(home + '/.claude/sessions/' + f.name))
+      if (r?.sessionId) regs.set(r.sessionId, r)
+    } catch {
+      // A registry file being written: skip it
+    }
+  }
+  const now = await $.clock.now()
   const list = []
   for (const key of await $.store.keys()) {
     if (!key.startsWith(PREFIX)) continue
-    const r = await $.store.get(key)
-    if (!r?.id) continue
+    const rec = await $.store.get(key)
+    if (!rec?.id) continue
+    const reg = regs.get(rec.id) ?? {}
+    const status = rec.status in ORDER ? rec.status : 'idle'
+    let changed = rec.statusSince ?? rec.updatedAt ?? 0
+    if (status === 'idle' && rec.lastMessageAt > 0) changed = changed ? Math.min(changed, rec.lastMessageAt) : rec.lastMessageAt
+    const since = changed ? Math.max(0, (now - changed) / 1000) : 0
+    // Quiet for 12 hours: off the board, as in the window
+    if (status === 'idle' && since > 12 * 3600) continue
+    const tasks = (Array.isArray(rec.tasks) ? rec.tasks : []).filter((t) => t?.status === 'pending' || t?.status === 'in_progress')
+    const active = strs(rec.summary?.active)
+    const pending = strs(rec.summary?.pending)
+    const endsWaiting = (x) => / · waits on you$/.test(x)
+    const summaryItems = [
+      ...active.filter((x) => !endsWaiting(x)).map((text) => ({ text, active: true, waitsOnYou: false })),
+      ...[...active.filter(endsWaiting), ...pending].map((x) => ({
+        text: x.replace(WAITS, ' ').trim(),
+        active: false,
+        waitsOnYou: /waits on you/i.test(x) && status === 'idle',
+      })),
+    ]
+    const fromTaskList = tasks.length > 0
+    const items = fromTaskList
+      ? [...summaryItems.filter((i) => i.waitsOnYou), ...tasks.map((t) => ({ text: String(t.subject ?? ''), active: t.status === 'in_progress', waitsOnYou: false }))]
+      : summaryItems
+    const cwd = rec.cwd ?? reg.cwd ?? ''
     list.push({
-      id: r.id,
-      title: r.title || r.request || dirName(r.cwd),
-      cwd: r.cwd ?? '',
-      status: r.status in ORDER ? r.status : 'idle',
-      step: r.step ?? '',
-      ask: r.ask ?? '',
-      done: r.summary?.done ?? '',
-      active: strs(r.summary?.active),
-      pending: strs(r.summary?.pending),
-      statusSince: r.statusSince ?? 0,
+      id: rec.id,
+      status,
+      since,
+      name: (reg.nameSource === 'derived' && rec.title) || reg.name || rec.title || dirName(cwd),
+      chip: reg.entrypoint === 'claude-desktop' ? 'DESKTOP' : reg.bridgeSessionId ? 'RC' : 'CLI',
+      task: rec.summary?.task ?? '',
+      ask: status === 'needs-you' ? (rec.ask ?? '') : '',
+      side: rec.summary?.side ?? '',
+      paused: rec.summary?.paused ?? '',
+      done: rec.summary?.done ?? '',
+      request: rec.request ?? '',
+      step: rec.step ?? '',
+      items,
+      fromTaskList,
     })
   }
-  // The same order in every session's pane: nothing depends on which session draws it
-  list.sort((a, b) => ORDER[a.status] - ORDER[b.status] || b.statusSince - a.statusSince || (a.id < b.id ? -1 : 1))
+  // The same order in every session's pane: needs you, working, idle; newest in each first
+  list.sort((a, b) => ORDER[a.status] - ORDER[b.status] || a.since - b.since || (a.id < b.id ? -1 : 1))
   await update($, rowsAtom, () => list)
 }
-
 
 // Take the person to a session: a Remote Control one by its claude.ai page, a Desktop one by its
 // Desktop id, otherwise the terminal window it runs in.
@@ -1575,24 +1610,88 @@ for ($i = 0; $i -lt 8 -and $p; $i++) {
   if (os === 'macos') return $.process.run(['osascript', '-e', `tell application "System Events" to set frontmost of (first process whose unix id is ${Number(reg.pid)}) to true`], { timeoutMs: 15000 })
 }
 
+// The window's dark palette (style.css)
+const PAL = {
+  text: '#F2F2F3', muted: '#9A9AA0', soft: '#B4B5B9', doing: '#DADADF', chip: '#45464B', track: '#26272B',
+  amber: '#E8A93A', amberInk: '#1A1203', amberText: '#F0BE62', green: '#4CC38A', greenInk: '#04140B', idle: '#8D8E91', idleInk: '#131416',
+  violet: '#C4B5FD',
+}
+const TILE = { 'needs-you': [PAL.amber, PAL.amberInk], working: [PAL.green, PAL.greenInk], idle: [PAL.idle, PAL.idleInk] }
+const STATUS_TEXT = { 'needs-you': PAL.amberText, working: PAL.green, idle: PAL.muted }
+const STATUS_LABEL = { 'needs-you': 'NEEDS YOU', working: 'WORKING', idle: 'IDLE' }
+const sinceText = (s) => (s < 60 ? 'now' : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`)
+const tileText = (i) => ' ' + String(i + 1).padStart(2, '0') + ' '
+
+// The card's lines, as the window's cardLines makes them
+function linesOf(r) {
+  const working = r.status === 'working'
+  const out = []
+  if (r.task) out.push({ g: '◎', t: r.task, gc: PAL.soft, tc: PAL.soft })
+  if (r.ask) out.push({ g: '?', t: r.ask, gc: PAL.amber, tc: PAL.amberText })
+  if (r.side) out.push({ g: '↪', t: r.side, gc: PAL.violet, tc: PAL.violet })
+  if (r.side && r.paused) out.push({ g: '⏸', t: 'Paused: ' + r.paused, gc: PAL.muted, tc: PAL.muted })
+  const doing = working ? r.items.filter((i) => i.active) : []
+  for (const i of doing) out.push({ g: '▶', t: i.text, gc: PAL.green, tc: PAL.doing, bold: true })
+  if (working && !doing.length && r.step) out.push({ g: '▶', t: r.step, gc: PAL.green, tc: PAL.doing })
+  if (r.done) out.push({ g: '✓', t: r.done, gc: PAL.green, tc: PAL.soft })
+  const rest = working ? r.items.filter((i) => !i.active) : [...r.items.filter((i) => i.active), ...r.items.filter((i) => !i.active)]
+  for (const i of rest) {
+    out.push(i.waitsOnYou ? { g: '!', t: i.text + ' · waits on you', gc: PAL.amber, tc: PAL.amberText } : { g: '·', t: i.text, gc: PAL.muted, tc: PAL.soft })
+  }
+  if (!r.items.length && !r.done && !r.ask && r.request) out.push({ g: '', t: `You asked: “${r.request}”`, tc: PAL.muted, italic: true })
+  if (r.fromTaskList) out.push({ g: '', t: "From the session's own task list", tc: PAL.muted, italic: true })
+  return out
+}
+
 async function renderPane($, e) {
   const { Box, Text, Button } = $.ui.resolve(e)
   const list = await read($, rowsAtom)
-  const now = await $.clock.now()
-  if (list.length === 0) return h(Text, { dimColor: true }, 'No sessions yet.')
-  return h(Box, { flexDirection: 'column', rowGap: 1 }, ...list.map((r) => {
-    const color = r.status === 'needs-you' ? 'yellow' : r.status === 'working' ? 'cyan' : 'green'
-    const lines = [
-      h(Button, { key: 'open-' + r.id, plain: true, label: `${MARK[r.status]} ${r.title}`, onPress: () => openSession($, r.id).catch(() => {}) }),
-      h(Text, { dimColor: true }, `${dirName(r.cwd)} · ${r.status} ${ago(now - r.statusSince)}`),
-    ]
-    if (r.status === 'needs-you' && r.ask) lines.push(h(Text, { color: 'yellow' }, `! ${r.ask}`))
-    if (r.done) lines.push(h(Text, {}, `✓ ${r.done}`))
-    for (const a of r.active) lines.push(h(Text, { color: 'cyan' }, `▶ ${a}`))
-    if (r.status === 'working' && r.step && r.active.length === 0) lines.push(h(Text, { color: 'cyan' }, `▶ ${r.step}`))
-    for (const p of r.pending.slice(0, 3)) lines.push(h(Text, { dimColor: true }, `· ${p}`))
-    return h(Box, { flexDirection: 'column', borderStyle: 'round', borderColor: color, paddingX: 1 }, ...lines)
-  }))
+  const n = { 'needs-you': 0, working: 0, idle: 0 }
+  for (const r of list) n[r.status]++
+  const width = Math.max(20, (e.viewport?.columns ?? 60) - 4)
+  const total = list.length
+  // The state bar: one segment per status, its length its share
+  const seg = (count, color) => (count ? h(Text, { key: color, color }, '━'.repeat(Math.max(1, Math.round((count / total) * width)))) : null)
+  const legend = (count, color, label) =>
+    count ? h(Box, { key: label, columnGap: 1 }, h(Text, { color }, '●'), h(Text, { color: PAL.muted }, label), h(Text, { bold: true, color: PAL.text }, String(count))) : null
+  const header = h(Box, { flexDirection: 'column', marginBottom: 1 },
+    h(Box, { columnGap: 1 }, h(Text, { bold: true, color: PAL.text }, 'Sessions'), h(Text, { color: PAL.muted }, total ? `${total} open` : 'none open')),
+    total ? h(Box, {}, seg(n['needs-you'], PAL.amber), seg(n.working, PAL.green), seg(n.idle, PAL.idle)) : h(Text, { color: PAL.track }, '━'.repeat(width)),
+    h(Box, { columnGap: 2 }, legend(n['needs-you'], PAL.amber, 'Needs you'), legend(n.working, PAL.green, 'Working'), legend(n.idle, PAL.idle, 'Idle')),
+  )
+  if (!total) {
+    return h(Box, { flexDirection: 'column' }, header,
+      h(Text, { bold: true, color: PAL.text }, 'No sessions in the last 12 hours'),
+      h(Text, { color: PAL.muted }, 'Start Claude Code in a terminal, or open a session in Claude Desktop. It shows up here within a few seconds.'))
+  }
+  const cards = list.map((r, idx) => {
+    const [tileBg, tileInk] = TILE[r.status]
+    const top = h(Box, { columnGap: 1 },
+      h(Text, { backgroundColor: tileBg, color: tileInk, bold: true }, tileText(idx)),
+      h(Text, { color: PAL.muted }, r.chip),
+      r.side ? h(Text, { color: PAL.violet }, 'SIDE TASK') : null,
+      h(Box, { flexGrow: 1 }),
+      h(Text, { color: STATUS_TEXT[r.status], bold: true }, `${STATUS_LABEL[r.status]} · ${sinceText(r.since)}`),
+    )
+    const name = h(Button, { key: 'open-' + r.id, plain: true, label: r.name, onPress: () => openSession($, r.id).catch(() => {}) })
+    const lines = linesOf(r).map((l, i) =>
+      h(Box, { key: String(i), columnGap: 1 },
+        l.g ? h(Box, { width: 2, flexShrink: 0 }, h(Text, { color: l.gc }, l.g)) : null,
+        h(Text, { color: l.tc, bold: l.bold, italic: l.italic, wrap: 'wrap' }, l.t)))
+    return h(Box, { key: r.id, flexDirection: 'column', borderStyle: 'round', borderColor: r.status === 'needs-you' ? PAL.amber : PAL.chip, paddingX: 1 },
+      top, name, ...lines)
+  })
+  // The strip: the first session that needs you, pinned above the list
+  const first = list.find((r) => r.status === 'needs-you')
+  const strip = first
+    ? h(Box, { borderStyle: 'round', borderColor: PAL.amber, paddingX: 1, columnGap: 1, marginBottom: 1 },
+        h(Text, { backgroundColor: PAL.amber, color: PAL.amberInk, bold: true }, tileText(list.indexOf(first))),
+        h(Button, { key: 'strip-' + first.id, plain: true, label: first.name, onPress: () => openSession($, first.id).catch(() => {}) }),
+        n['needs-you'] > 1 ? h(Text, { color: PAL.amberText }, `+${n['needs-you'] - 1}`) : null,
+        h(Box, { flexGrow: 1 }),
+        h(Text, { color: PAL.amberText, bold: true }, `NEEDS YOU · ${sinceText(first.since)}`))
+    : null
+  return h(Box, { flexDirection: 'column' }, header, strip, h(Box, { flexDirection: 'column', rowGap: 1 }, ...cards))
 }
 
 async function collectorStart($, e, next) {
