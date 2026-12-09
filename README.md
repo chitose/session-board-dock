@@ -4,6 +4,8 @@ A Claude Code mod that shows every Claude Code session on your computer in a **d
 
 A fork of [Session Board](https://github.com/KiranPothana/session-board) by Kiran Pothana (MIT). It keeps the original's session tracking and summaries, and replaces its standalone window app with a pane.
 
+Click a session's name to open it: Claude Desktop sessions in Desktop, Remote Control ones on claude.ai, terminal ones by bringing their window forward.
+
 ## Install
 
 ```

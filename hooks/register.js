@@ -1536,15 +1536,57 @@ async function refreshRows($) {
   await update($, rowsAtom, () => list)
 }
 
+
+// Take the person to a session: a Remote Control one by its claude.ai page, a Desktop one by its
+// Desktop id, otherwise the terminal window it runs in.
+async function openSession($, id) {
+  const home = await homeOf($)
+  const dir = home + '/.claude/sessions'
+  let reg = null
+  for (const f of await $.fs.list(dir).catch(() => [])) {
+    if (!f.name.endsWith('.json')) continue
+    try {
+      const r = JSON.parse(await $.fs.read(dir + '/' + f.name))
+      if (r?.sessionId === id) { reg = r; break }
+    } catch {
+      // A registry file being written: skip it
+    }
+  }
+  if (!reg) return $.ui.toast('Session Board: that session is no longer running')
+  const os = await osOf($)
+  const openUrl = (url) =>
+    os === 'windows'
+      ? powershell($, `Start-Process ${psQuote(url)}`, 15000)
+      : $.process.run([os === 'macos' ? 'open' : 'xdg-open', url], { timeoutMs: 15000 })
+  if (reg.bridgeSessionId) return openUrl('claude://claude.ai/code/' + reg.bridgeSessionId)
+  if (reg.entrypoint === 'claude-desktop' && reg.hostSessionId) {
+    return openUrl('claude://code/continue?session=' + encodeURIComponent(reg.hostSessionId) + '&source=session_board')
+  }
+  if (!reg.pid) return
+  if (os === 'windows') {
+    // Walk up from the claude process to the first ancestor with a window, and bring it forward
+    const script = `$p = ${Number(reg.pid)}; $sh = New-Object -ComObject WScript.Shell
+for ($i = 0; $i -lt 8 -and $p; $i++) {
+  $proc = Get-Process -Id $p -ErrorAction SilentlyContinue
+  if ($proc -and $proc.MainWindowHandle -ne 0) { [void]$sh.AppActivate($p); break }
+  $p = (Get-CimInstance Win32_Process -Filter "ProcessId=$p" -ErrorAction SilentlyContinue).ParentProcessId
+}`
+    return powershell($, script, 15000)
+  }
+  if (os === 'macos') return $.process.run(['osascript', '-e', `tell application "System Events" to set frontmost of (first process whose unix id is ${Number(reg.pid)}) to true`], { timeoutMs: 15000 })
+}
+
 async function renderPane($, e) {
-  const { Box, Text } = $.ui.resolve(e)
+  const { Box, Text, Button } = $.ui.resolve(e)
   const list = await read($, rowsAtom)
   const now = await $.clock.now()
   if (list.length === 0) return h(Text, { dimColor: true }, 'No sessions yet.')
   return h(Box, { flexDirection: 'column', rowGap: 1 }, ...list.map((r) => {
     const color = r.status === 'needs-you' ? 'yellow' : r.status === 'working' ? 'cyan' : 'green'
     const lines = [
-      h(Text, { bold: true, color }, `${MARK[r.status]} ${r.title}${r.isMe ? ' (this)' : ''}`),
+      r.isMe
+        ? h(Text, { bold: true, color }, `${MARK[r.status]} ${r.title} (this)`)
+        : h(Button, { key: 'open-' + r.id, plain: true, label: `${MARK[r.status]} ${r.title}`, onPress: () => openSession($, r.id).catch(() => {}) }),
       h(Text, { dimColor: true }, `${dirName(r.cwd)} · ${r.status} ${ago(now - r.statusSince)}`),
     ]
     if (r.status === 'needs-you' && r.ask) lines.push(h(Text, { color: 'yellow' }, `! ${r.ask}`))
