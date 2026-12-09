@@ -9,7 +9,6 @@ export interface BoardRow {
   active: string[]
   pending: string[]
   statusSince: number
-  isMe: boolean
 }
 
 declare module 'claude-code' {

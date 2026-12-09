@@ -1512,7 +1512,6 @@ const ago = (ms) => {
 const dirName = (p) => String(p ?? '').split(/[\/]/).filter(Boolean).pop() ?? '?'
 
 async function refreshRows($) {
-  const myId = await $.session.id()
   const list = []
   for (const key of await $.store.keys()) {
     if (!key.startsWith(PREFIX)) continue
@@ -1529,10 +1528,10 @@ async function refreshRows($) {
       active: strs(r.summary?.active),
       pending: strs(r.summary?.pending),
       statusSince: r.statusSince ?? 0,
-      isMe: r.id === myId,
     })
   }
-  list.sort((a, b) => ORDER[a.status] - ORDER[b.status] || b.statusSince - a.statusSince)
+  // The same order in every session's pane: nothing depends on which session draws it
+  list.sort((a, b) => ORDER[a.status] - ORDER[b.status] || b.statusSince - a.statusSince || (a.id < b.id ? -1 : 1))
   await update($, rowsAtom, () => list)
 }
 
@@ -1584,9 +1583,7 @@ async function renderPane($, e) {
   return h(Box, { flexDirection: 'column', rowGap: 1 }, ...list.map((r) => {
     const color = r.status === 'needs-you' ? 'yellow' : r.status === 'working' ? 'cyan' : 'green'
     const lines = [
-      r.isMe
-        ? h(Text, { bold: true, color }, `${MARK[r.status]} ${r.title} (this)`)
-        : h(Button, { key: 'open-' + r.id, plain: true, label: `${MARK[r.status]} ${r.title}`, onPress: () => openSession($, r.id).catch(() => {}) }),
+      h(Button, { key: 'open-' + r.id, plain: true, label: `${MARK[r.status]} ${r.title}`, onPress: () => openSession($, r.id).catch(() => {}) }),
       h(Text, { dimColor: true }, `${dirName(r.cwd)} · ${r.status} ${ago(now - r.statusSince)}`),
     ]
     if (r.status === 'needs-you' && r.ask) lines.push(h(Text, { color: 'yellow' }, `! ${r.ask}`))
