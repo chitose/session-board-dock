@@ -1579,14 +1579,14 @@ async function collectorStart($, e, next) {
 
 export function register(on) {
   on('session.start', async ($, e, next) => {
-    await $.command.register({ name: 'session-board', description: 'Open the Session Board pane' })
+    await $.command.register({ name: 'session-board-dock', description: 'Open the Session Board pane' })
     void $.ui.open({ id: PANE, title: PANE_TITLE })
     void refreshRows($).catch(() => {})
     $.clock.every(POLL_MS, () => void refreshRows($).catch(() => {}))
     return collectorStart($, e, next)
   })
 
-  on('command.run', { command: 'session-board' }, async ($) => {
+  on('command.run', { command: 'session-board-dock' }, async ($) => {
     await $.ui.open({ id: PANE, title: PANE_TITLE })
     return { text: 'Session Board pane opened.' }
   })

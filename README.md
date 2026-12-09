@@ -10,7 +10,7 @@ A fork of [Session Board](https://github.com/KiranPothana/session-board) by Kira
 /plugin install session-board-dock --marketplace chitose/session-board-dock
 ```
 
-Answer `y` to add the marketplace, then pick a scope. The pane opens when a session starts; `/session-board` reopens it.
+Answer `y` to add the marketplace, then pick a scope. The pane opens when a session starts; `/session-board-dock` opens it (a pane opened automatically shows only on a wide window).
 
 Disable the original `session-board` plugin if you have it, or both will make summary calls.
 
