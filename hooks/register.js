@@ -1616,6 +1616,8 @@ const PAL = {
   amber: '#E8A93A', amberInk: '#1A1203', amberText: '#F0BE62', green: '#4CC38A', greenInk: '#04140B', idle: '#8D8E91', idleInk: '#131416',
   violet: '#C4B5FD',
 }
+// Card borders by status, in named colours every surface draws
+const BORDER = { 'needs-you': 'yellow', working: 'green', idle: 'gray' }
 const TILE = { 'needs-you': [PAL.amber, PAL.amberInk], working: [PAL.green, PAL.greenInk], idle: [PAL.idle, PAL.idleInk] }
 const STATUS_TEXT = { 'needs-you': PAL.amberText, working: PAL.green, idle: PAL.muted }
 const STATUS_LABEL = { 'needs-you': 'NEEDS YOU', working: 'WORKING', idle: 'IDLE' }
@@ -1678,13 +1680,13 @@ async function renderPane($, e) {
       h(Box, { key: String(i), columnGap: 1 },
         l.g ? h(Box, { width: 2, flexShrink: 0 }, h(Text, { color: l.gc }, l.g)) : null,
         h(Text, { color: l.tc, bold: l.bold, italic: l.italic, wrap: 'wrap' }, l.t)))
-    return h(Box, { key: r.id, flexDirection: 'column', borderStyle: 'round', borderColor: r.status === 'needs-you' ? PAL.amber : PAL.chip, paddingX: 1 },
+    return h(Box, { key: r.id, flexDirection: 'column', borderStyle: 'round', borderColor: BORDER[r.status], paddingX: 1 },
       top, name, ...lines)
   })
   // The strip: the first session that needs you, pinned above the list
   const first = list.find((r) => r.status === 'needs-you')
   const strip = first
-    ? h(Box, { borderStyle: 'round', borderColor: PAL.amber, paddingX: 1, columnGap: 1, marginBottom: 1 },
+    ? h(Box, { borderStyle: 'round', borderColor: 'yellow', paddingX: 1, columnGap: 1, marginBottom: 1 },
         h(Text, { backgroundColor: PAL.amber, color: PAL.amberInk, bold: true }, tileText(list.indexOf(first))),
         h(Button, { key: 'strip-' + first.id, plain: true, label: first.name, onPress: () => openSession($, first.id).catch(() => {}) }),
         n['needs-you'] > 1 ? h(Text, { color: PAL.amberText }, `+${n['needs-you'] - 1}`) : null,
